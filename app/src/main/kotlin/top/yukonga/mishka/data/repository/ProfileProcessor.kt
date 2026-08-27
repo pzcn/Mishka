@@ -11,6 +11,7 @@ import top.yukonga.mishka.data.bridge.MishkaCoreBridge
 import top.yukonga.mishka.data.bridge.MishkaCoreError
 import top.yukonga.mishka.domain.model.ProfileType
 import top.yukonga.mishka.platform.ProfileFileManager
+import java.io.File
 import java.net.URI
 
 /**
@@ -88,6 +89,10 @@ class ProfileProcessor(
                     fileManager.readImportedFile(uuid, "config.yaml")?.let {
                         fileManager.writeProcessingConfig(dir, it)
                     }
+                    // processing/ 每次更新都会清空。先把上次已提交的 provider 副本带回沙箱，
+                    // native 重新下载订阅 YAML 后若 provider 路径未变，prefetch 的 os.Stat 可直接命中。
+                    // 持久 URL cache 仍作为跨 path/迁移的第二层兜底。
+                    seedImportedProviders(uuid, dir)
                     snap to dir
                 } else {
                     val pending = repo.queryPending(uuid)
@@ -160,6 +165,24 @@ class ProfileProcessor(
             } catch (t: Throwable) {
                 withContext(NonCancellable) { fileManager.cleanupProcessing() }
                 throw t
+            }
+        }
+    }
+
+    /**
+     * 把上次 commit 的 provider 文件带回 processing。copyRecursively 不保留 mtime，
+     * 复制后恢复时间，避免后续 commit 把 provider interval 误判为“刚刚更新”。
+     */
+    private fun seedImportedProviders(uuid: String, workDir: String) {
+        val source = File(fileManager.getImportedDir(uuid), "providers")
+        if (!source.isDirectory) return
+        val target = File(workDir, "providers")
+        source.copyRecursively(target, overwrite = true)
+        source.walkTopDown().forEach { file ->
+            if (!file.isFile) return@forEach
+            runCatching {
+                val targetFile = File(target, file.relativeTo(source).path)
+                if (targetFile.isFile) targetFile.setLastModified(file.lastModified())
             }
         }
     }
