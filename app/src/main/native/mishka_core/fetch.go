@@ -50,6 +50,18 @@ type FetchResult struct {
 	FileName string `json:"fileName"`
 }
 
+type providerCacheItem struct {
+	key         string
+	cacheKey    string
+	cachePath   string
+	runtimePath string
+}
+
+type providerCacheEntry struct {
+	cacheKey    string
+	runtimePath string
+}
+
 // 成功返回 JSON FetchResult 的 C.CString；失败返回 "error: ..."；NULL 表示参数非法。
 // 调用方必须 mishkaFreeString 释放返回值。进度由 mishkaQueryProgress 轮询。
 // userAgent 留空时退回 mishkaCoreInit 设置的全局默认 UA。
@@ -57,6 +69,7 @@ type FetchResult struct {
 //export mishkaFetchAndValid
 func mishkaFetchAndValid(
 	cWorkDir *C.char,
+	cProfileID *C.char,
 	cURL *C.char,
 	force C.int,
 	cHttpProxy *C.char,
@@ -65,6 +78,7 @@ func mishkaFetchAndValid(
 ) *C.char {
 	return guardString(func() string {
 		workDir := C.GoString(cWorkDir)
+		profileID := C.GoString(cProfileID)
 		rawURL := C.GoString(cURL)
 		httpProxy := C.GoString(cHttpProxy)
 		userAgent := C.GoString(cUserAgent)
@@ -74,7 +88,7 @@ func mishkaFetchAndValid(
 		defer cancelRegistry.Delete(int32(token))
 		defer progressStore.Delete(int32(token))
 
-		result, err := runFetchAndValid(ctx, int32(token), workDir, rawURL, force != 0, httpProxy, userAgent)
+		result, err := runFetchAndValid(ctx, int32(token), workDir, profileID, rawURL, force != 0, httpProxy, userAgent)
 		if err != nil {
 			return "error: " + err.Error()
 		}
@@ -86,7 +100,7 @@ func mishkaFetchAndValid(
 func runFetchAndValid(
 	ctx context.Context,
 	token int32,
-	workDir, rawURL string,
+	workDir, profileID, rawURL string,
 	force bool,
 	httpProxy string,
 	userAgent string,
@@ -94,6 +108,20 @@ func runFetchAndValid(
 	if err := os.MkdirAll(workDir, 0700); err != nil {
 		return nil, fmt.Errorf("create workDir: %w", err)
 	}
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" || profileID == "." || profileID == ".." || strings.ContainsAny(profileID, `/\\`) {
+		return nil, errors.New("invalid profile id")
+	}
+	profileRoot := P.Dir(workDir)
+	providerCacheDir := P.Join(profileRoot, "provider-cache", profileID)
+	previousDir := P.Join(profileRoot, "imported", profileID)
+	if err := os.MkdirAll(providerCacheDir, 0700); err != nil {
+		return nil, fmt.Errorf("create provider cache: %w", err)
+	}
+	// runtime 可能已按 provider 自己的 interval / 手动刷新更新 imported/ 下的副本；
+	// 更新订阅前先把较新的副本回灌到持久 cache，避免下一次订阅更新又退回旧内容。
+	syncProviderCache(previousDir, providerCacheDir)
+
 	// 空 UA 退回 mishkaCoreInit 设置的全局默认 —— 用户没显式覆写时仍走 ClashMetaForAndroid
 	effectiveUA := strings.TrimSpace(userAgent)
 	if effectiveUA == "" {
@@ -145,7 +173,8 @@ func runFetchAndValid(
 	if err := os.MkdirAll(providersDir, 0700); err != nil {
 		return nil, fmt.Errorf("create providers dir: %w", err)
 	}
-	patchProvidersPath(rawCfg, providersDir)
+	providerItems := patchProvidersPath(rawCfg, providersDir, providerCacheDir)
+	restoreProviderCache(workDir, providerItems)
 
 	prefetchProviders(ctx, token, rawCfg, effectiveUA)
 
@@ -164,6 +193,11 @@ func runFetchAndValid(
 		return nil, fmt.Errorf("validate config: %w", err)
 	}
 	destroyProviders(cfg)
+
+	// 只有完整 Parse 成功后才把本次 provider 副本写回持久 cache。这样校验失败不会
+	// 用半成品覆盖上一份已知可用缓存。cache 本身只是优化，落盘失败不影响本次 commit。
+	persistProviderCache(workDir, providerItems)
+	pruneProviderCache(providerCacheDir, providerItems)
 
 	return result, nil
 }
@@ -212,7 +246,7 @@ func fetchURL(ctx context.Context, u *url.URL, dest string, result *FetchResult,
 }
 
 // Content-Disposition 的 filename 常携带订阅名（subconverter / 机场面板惯例）。
-// mime.ParseMediaType 原生解码 RFC 5987 的 filename*=UTF-8''<name> 扩展参数。
+// mime.ParseMediaType 原生解码 RFC 5987 的 filename* 扩展参数。
 func dispositionFileName(header string) string {
 	if header == "" {
 		return ""
@@ -273,21 +307,171 @@ func parseUserinfo(header string, result *FetchResult) {
 	}
 }
 
-// 把每个 provider 的 path 改写成 workDir/providers/<basename> 绝对路径，
-// Parse 时 mihomo 用 constant.Path.Resolve(provider.path) 解析，相对路径会落到 homeDir 之外。
-func patchProvidersPath(cfg *config.RawConfig, providersDir string) {
-	forEachProviders(cfg, func(_, _ int, _ string, provider map[string]any, _ string) {
+// 远程 provider 的 Parse path 继续使用 processing/providers/<basename>，完全保留旧校验
+// 语义；持久 cache 仅按 kind + URL hash 做网络下载的复用层，不直接暴露给 mihomo。
+func patchProvidersPath(cfg *config.RawConfig, providersDir, providerCacheDir string) []providerCacheItem {
+	items := make([]providerCacheItem, 0, len(cfg.ProxyProvider)+len(cfg.RuleProvider))
+	forEachProviders(cfg, func(_, _ int, key string, provider map[string]any, kind string) {
 		urlStr, _ := provider["url"].(string)
+		urlStr = strings.TrimSpace(urlStr)
 		pathStr, _ := provider["path"].(string)
 		if urlStr == "" && pathStr == "" {
 			return
 		}
-		fileName := utils.MakeHash([]byte(urlStr)).String()
+
+		runtimeName := utils.MakeHash([]byte(urlStr)).String()
 		if pathStr != "" {
-			fileName = filepath.Base(pathStr)
+			runtimeName = filepath.Base(pathStr)
 		}
-		provider["path"] = P.Join(providersDir, fileName)
+		runtimePath := P.Join("providers", runtimeName)
+		provider["path"] = P.Join(providersDir, runtimeName)
+
+		if urlStr == "" {
+			return
+		}
+		hash := utils.MakeHash([]byte(urlStr)).String()
+		cacheKey := P.Join(kind, hash)
+		items = append(items, providerCacheItem{
+			key:         key,
+			cacheKey:    cacheKey,
+			cachePath:   P.Join(providerCacheDir, cacheKey),
+			runtimePath: runtimePath,
+		})
 	})
+	return items
+}
+
+// processing/ 每次都会清空；命中持久 cache 时只做一次本地原子复制，随后原有
+// prefetchProviders 的 os.Stat 就会跳过 HTTP 请求。保留 cache mtime 供 runtime interval 使用。
+func restoreProviderCache(workDir string, items []providerCacheItem) {
+	for _, item := range items {
+		dest, ok := safeProfilePath(workDir, item.runtimePath)
+		if !ok {
+			continue
+		}
+		if _, err := os.Stat(dest); err == nil {
+			continue
+		}
+		info, err := os.Stat(item.cachePath)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		_ = copyFileAtomicPreserveTime(item.cachePath, dest, info.ModTime())
+	}
+}
+
+// 上次已提交的 config.yaml 能确定 URL cache key ↔ runtime 文件映射。每次更新先用它
+// 回灌 imported/ 中可能被 mihomo 刷新的 provider；老版本也无需单独迁移标记。
+func syncProviderCache(previousDir, providerCacheDir string) {
+	for _, entry := range providerEntriesFromConfig(previousDir) {
+		src, ok := safeProfilePath(previousDir, entry.runtimePath)
+		if !ok {
+			continue
+		}
+		dest, ok := safeCachePath(providerCacheDir, entry.cacheKey)
+		if !ok {
+			continue
+		}
+		srcInfo, err := os.Stat(src)
+		if err != nil || !srcInfo.Mode().IsRegular() {
+			continue
+		}
+		if destInfo, err := os.Stat(dest); err == nil && !srcInfo.ModTime().After(destInfo.ModTime()) {
+			continue
+		}
+		_ = copyFileAtomicPreserveTime(src, dest, srcInfo.ModTime())
+	}
+}
+
+func providerEntriesFromConfig(profileDir string) []providerCacheEntry {
+	raw, err := os.ReadFile(P.Join(profileDir, "config.yaml"))
+	if err != nil {
+		return nil
+	}
+	cfg, err := config.UnmarshalRawConfig(raw)
+	if err != nil {
+		return nil
+	}
+	entries := make([]providerCacheEntry, 0, len(cfg.ProxyProvider)+len(cfg.RuleProvider))
+	forEachProviders(cfg, func(_, _ int, _ string, provider map[string]any, kind string) {
+		urlStr, _ := provider["url"].(string)
+		urlStr = strings.TrimSpace(urlStr)
+		if urlStr == "" {
+			return
+		}
+		pathStr, _ := provider["path"].(string)
+		hash := utils.MakeHash([]byte(urlStr)).String()
+		runtimeName := hash
+		if pathStr != "" {
+			runtimeName = filepath.Base(pathStr)
+		}
+		entries = append(entries, providerCacheEntry{
+			cacheKey:    P.Join(kind, hash),
+			runtimePath: P.Join("providers", runtimeName),
+		})
+	})
+	return entries
+}
+
+func safeProfilePath(root, relative string) (string, bool) {
+	clean := filepath.Clean(relative)
+	if clean == "." || clean == ".." || filepath.IsAbs(clean) || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	target := filepath.Join(root, clean)
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	return target, true
+}
+
+func safeCachePath(root, cacheKey string) (string, bool) {
+	parts := strings.Split(P.Clean(cacheKey), "/")
+	if len(parts) != 2 || (parts[0] != "rules" && parts[0] != "proxies") || parts[1] == "" || parts[1] == "." || parts[1] == ".." {
+		return "", false
+	}
+	return filepath.Join(root, parts[0], parts[1]), true
+}
+
+func persistProviderCache(workDir string, items []providerCacheItem) {
+	for _, item := range items {
+		src, ok := safeProfilePath(workDir, item.runtimePath)
+		if !ok {
+			continue
+		}
+		info, err := os.Stat(src)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if cacheInfo, err := os.Stat(item.cachePath); err == nil && !info.ModTime().After(cacheInfo.ModTime()) {
+			continue
+		}
+		_ = copyFileAtomicPreserveTime(src, item.cachePath, info.ModTime())
+	}
+}
+
+func pruneProviderCache(providerCacheDir string, items []providerCacheItem) {
+	active := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		active[item.cacheKey] = struct{}{}
+	}
+	for _, kind := range []string{"proxies", "rules"} {
+		dir := P.Join(providerCacheDir, kind)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			cacheKey := P.Join(kind, entry.Name())
+			if _, keep := active[cacheKey]; !keep {
+				_ = os.Remove(P.Join(dir, entry.Name()))
+			}
+		}
+	}
 }
 
 // best-effort：单个下载失败不阻塞 Parse；缺 provider 时 Parse 自己会报错。
@@ -298,6 +482,7 @@ func prefetchProviders(ctx context.Context, token int32, cfg *config.RawConfig, 
 		dest string
 	}
 	var items []item
+	seen := make(map[string]struct{})
 	forEachProviders(cfg, func(_, _ int, key string, provider map[string]any, _ string) {
 		urlStr, _ := provider["url"].(string)
 		dest, _ := provider["path"].(string)
@@ -307,6 +492,10 @@ func prefetchProviders(ctx context.Context, token int32, cfg *config.RawConfig, 
 		if _, err := os.Stat(dest); err == nil {
 			return
 		}
+		if _, exists := seen[dest]; exists {
+			return
+		}
+		seen[dest] = struct{}{}
 		items = append(items, item{key: key, url: urlStr, dest: dest})
 	})
 
@@ -354,10 +543,13 @@ func prefetchProviders(ctx context.Context, token int32, cfg *config.RawConfig, 
 
 // 写临时文件再 rename（同目录 rename 在 ext4/f2fs 上原子）。直写目标路径时进程被杀 /
 // 断电 / OOM kill 都会留下截断的非空 YAML，而 prefetch 只按 os.Stat 判存在就跳过，
-// 坏文件从此永远不会重下——只能删订阅重导。
+// 坏 cache 会被后续更新持续命中，因此写 provider 与订阅文件都必须原子替换。
 //
 // 不能用 defer f.Close()：rename 前必须显式 Close 并检查错误，否则写缓冲的错误被吞掉。
 func writeFileAtomic(dest string, src io.Reader) (int64, error) {
+	if err := os.MkdirAll(path.Dir(dest), 0700); err != nil {
+		return 0, err
+	}
 	tmp, err := os.CreateTemp(path.Dir(dest), path.Base(dest)+".tmp")
 	if err != nil {
 		return 0, err
@@ -388,6 +580,18 @@ func writeFileAtomic(dest string, src io.Reader) (int64, error) {
 		return 0, err
 	}
 	return n, nil
+}
+
+func copyFileAtomicPreserveTime(src, dest string, modTime time.Time) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if _, err := writeFileAtomic(dest, in); err != nil {
+		return err
+	}
+	return os.Chtimes(dest, modTime, modTime)
 }
 
 func fetchProvider(ctx context.Context, u *url.URL, dest string, userAgent string) error {

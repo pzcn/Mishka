@@ -53,6 +53,7 @@ object MishkaCoreBridge {
 
     suspend fun fetchAndValid(
         workDir: String,
+        profileId: String,
         url: String,
         force: Boolean,
         httpProxy: String?,
@@ -78,7 +79,7 @@ object MishkaCoreBridge {
                 // age 全局密钥进程级共享：fetchAndValid 由 processLock 串行，fetch 前设置、后清空。
                 nativeSetAgeSecretKey(ageSecretKey)
                 try {
-                    nativeFetchAndValid(workDir, url, force, httpProxy, userAgent, token)
+                    nativeFetchAndValid(workDir, profileId, url, force, httpProxy, userAgent, token)
                 } finally {
                     nativeDone.set(true)
                     nativeSetAgeSecretKey("")
@@ -124,6 +125,7 @@ object MishkaCoreBridge {
     @JvmStatic
     private external fun nativeFetchAndValid(
         workDir: String,
+        profileId: String,
         url: String,
         force: Boolean,
         httpProxy: String?,

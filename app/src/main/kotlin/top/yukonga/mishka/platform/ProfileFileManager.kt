@@ -4,8 +4,10 @@ package top.yukonga.mishka.platform
  * 订阅配置文件操作接口。三阶段目录：
  *
  * - pending/{uuid}/    草稿，create/edit 阶段写入
- * - processing/        单例沙箱，每次 prepareProcessing 清空后从 pending 复制；fetch / providers 下载 / mihomo -t 全部在此完成
+ * - processing/        单例沙箱，每次 prepareProcessing 清空后从 pending 复制；fetch / providers 校验 / mihomo -t 全部在此完成
  * - imported/{uuid}/   commit 后从 processing 拷贝到这里，作为最终运行配置
+ *
+ * 远程 provider 的下载复用缓存独立位于 provider-cache/{uuid}/，不参与 processing 的事务 swap。
  */
 interface ProfileFileManager {
     // === per-uuid pending ===
@@ -46,6 +48,6 @@ interface ProfileFileManager {
     fun writeImportedFile(uuid: String, relativePath: String, content: String)
     fun deleteDirs(uuid: String)
 
-    /** 删除 imported/ 与 pending/ 下不属于 [knownUuids] 的目录（启动时清孤儿），返回被删的 uuid。 */
+    /** 删除 imported/、pending/ 与 provider-cache/ 下不属于 [knownUuids] 的目录（启动时清孤儿），返回被删的 uuid。 */
     fun deleteOrphanDirs(knownUuids: Set<String>): List<String>
 }

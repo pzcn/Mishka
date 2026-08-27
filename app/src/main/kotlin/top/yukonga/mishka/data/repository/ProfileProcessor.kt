@@ -107,6 +107,7 @@ class ProfileProcessor(
                 val result = try {
                     MishkaCoreBridge.fetchAndValid(
                         workDir = workDir,
+                        profileId = snapshot.uuid,
                         url = if (snapshot.type == ProfileType.Url) snapshot.source else "",
                         force = snapshot.type == ProfileType.Url,
                         httpProxy = proxyUrl,

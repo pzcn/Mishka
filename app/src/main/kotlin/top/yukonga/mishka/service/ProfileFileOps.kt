@@ -162,6 +162,9 @@ object ProfileFileOps {
             staging.deleteRecursively()
             throw IOException("Cannot swap in imported/$uuid")
         }
+        // copyRecursively 不保留 mtime。provider interval 依赖文件时间判断是否到期，
+        // 因此提交后把 native 从持久 cache 带到 processing/ 的原始 mtime 恢复回来。
+        restoreProviderTimestamps(processing, imported)
         if (movedAside) removeMaybeRootOwned(old)
         if (pending.exists()) pending.deleteRecursively()
     }
@@ -171,16 +174,33 @@ object ProfileFileOps {
         if (dir.exists() && !dir.deleteRecursively()) RootHelper.rmRfAsRoot(dir.absolutePath)
     }
 
+    /** 只恢复 provider 普通文件的 mtime；失败不应让已经完成的目录 swap 回滚。 */
+    private fun restoreProviderTimestamps(sourceRoot: File, targetRoot: File) {
+        val source = File(sourceRoot, "providers")
+        val target = File(targetRoot, "providers")
+        if (!source.isDirectory || !target.isDirectory) return
+        source.walkTopDown().forEach { file ->
+            if (!file.isFile) return@forEach
+            runCatching {
+                val targetFile = File(target, file.relativeTo(source).path)
+                if (targetFile.isFile) targetFile.setLastModified(file.lastModified())
+            }
+        }
+    }
+
     // === 删除与复制 ===
 
     fun deleteProfileDirs(context: Context, uuid: String) {
-        val imported = File(getWorkDir(context), "imported/$uuid")
-        val pending = File(getWorkDir(context), "pending/$uuid")
-        val runtime = File(getWorkDir(context), "runtime/$uuid")
+        val workDir = getWorkDir(context)
+        val imported = File(workDir, "imported/$uuid")
+        val pending = File(workDir, "pending/$uuid")
+        val runtime = File(workDir, "runtime/$uuid")
+        val providerCache = File(workDir, "provider-cache/$uuid")
         if (imported.exists() && !imported.deleteRecursively()) {
             RootHelper.rmRfAsRoot(imported.absolutePath)
         }
         if (pending.exists()) pending.deleteRecursively()
+        if (providerCache.exists()) removeMaybeRootOwned(providerCache)
         // runtime/{uuid} 通常在 ROOT 停止时已被 cleanupRootRuntime 清掉；
         // 此处是兜底：若 app 崩溃未走正常 stop 路径，会有 root:root 残留，Kotlin 删不掉。
         if (runtime.exists() && !runtime.deleteRecursively()) {
@@ -189,14 +209,14 @@ object ProfileFileOps {
     }
 
     /**
-     * 删除 imported/ 与 pending/ 下不属于 [knownUuids] 的目录，返回被删的 uuid。
+     * 删除 imported/、pending/ 与 provider-cache/ 下不属于 [knownUuids] 的目录，返回被删的 uuid。
      *
      * 删除订阅是「先删 DB 行 → 再删目录」两步，中间进程死亡就留下永远无人认领的目录；
      * 只有 DB 才知道哪些还算数，故按现存 uuid 反扫。
      */
     fun deleteOrphanProfileDirs(context: Context, knownUuids: Set<String>): List<String> {
         val workDir = getWorkDir(context)
-        val orphans = listOf("imported", "pending")
+        val orphans = listOf("imported", "pending", "provider-cache")
             .flatMap { sub -> File(workDir, sub).listFiles()?.filter { it.isDirectory }.orEmpty() }
             .map { it.name }
             .distinct()
@@ -223,6 +243,8 @@ object ProfileFileOps {
         runtime.mkdirs()
         if (imported.exists()) {
             imported.copyRecursively(runtime, overwrite = true)
+            // ROOT runtime 也是复制品；保留 mtime 才不会每次启动都重置 provider interval。
+            restoreProviderTimestamps(imported, runtime)
         }
         ensureGeodataLinks(context, runtime)
         return runtime
